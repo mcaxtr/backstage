@@ -18,7 +18,10 @@ import { Knex } from 'knex';
 import uniq from 'lodash/uniq';
 import { DbRefreshStateRow } from '../../tables';
 import { retryOnDeadlock } from '../../util';
-import { markForStitching } from '../stitcher/markForStitching';
+import {
+  findEmittedRelationSources,
+  markSurvivingRelationSources,
+} from '../relations/findRelationSources';
 
 /**
  * Finds and deletes all orphaned entities, i.e. entities that do not have any
@@ -31,8 +34,7 @@ export async function deleteOrphanedEntities(options: {
   const { knex } = options;
 
   const runIteration = async (tx: Knex.Transaction | Knex) => {
-    // Keep orphan discovery and relation lookup in one statement so that they
-    // observe the same database snapshot.
+    // Discover orphans and incoming relations in the same snapshot.
     const findOrphanRefs = (orphanRefs: Knex.QueryBuilder) =>
       orphanRefs
         .from('refresh_state')
@@ -51,7 +53,7 @@ export async function deleteOrphanedEntities(options: {
     const candidates = await candidateQuery
       .select({
         entityId: 'orphan.entity_id',
-        relationSourceId: 'relation_source.entity_id',
+        sourceRef: 'relations.source_entity_ref',
       })
       .from('orphan_refs')
       .join(
@@ -63,11 +65,6 @@ export async function deleteOrphanedEntities(options: {
         'relations',
         'relations.target_entity_ref',
         'orphan_refs.entity_ref',
-      )
-      .leftOuterJoin(
-        'refresh_state as relation_source',
-        'relation_source.entity_ref',
-        'relations.source_entity_ref',
       );
 
     if (!candidates.length) {
@@ -77,13 +74,14 @@ export async function deleteOrphanedEntities(options: {
     const orphanIds: string[] = uniq(candidates.map(r => r.entityId));
 
     // Serialize with concurrent reference inserts, which take a key-share lock
-    // on the target row while checking their foreign key. Rechecking in the
-    // following statement then observes references that committed while this
-    // lock was being acquired.
+    // on the target row while checking their foreign key. Read emitted
+    // relations after the lock so we also see in-flight processor writes.
     await tx<DbRefreshStateRow>('refresh_state')
       .select('entity_id')
       .whereIn('entity_id', orphanIds)
       .forUpdate();
+
+    const emitted = await findEmittedRelationSources(tx, orphanIds);
 
     // Recheck the orphan status in the deletion statement. An entity may have
     // gained a reference since the candidate query completed.
@@ -116,18 +114,13 @@ export async function deleteOrphanedEntities(options: {
       deletedIds = new Set(orphanIds.filter(id => !remainingIds.has(id)));
     }
 
-    const orphanRelationIds: string[] = uniq(
-      candidates
-        .filter(candidate => deletedIds.has(candidate.entityId))
-        .map(candidate => candidate.relationSourceId)
-        .filter(Boolean),
-    );
-
-    // Mark all of the things that the orphans had relations to for stitching
-    await markForStitching({
-      knex: tx,
-      entityIds: orphanRelationIds,
-    });
+    const sources = new Set<string>();
+    for (const { entityId, sourceRef } of [...candidates, ...emitted]) {
+      if (sourceRef && deletedIds.has(entityId)) {
+        sources.add(sourceRef);
+      }
+    }
+    await markSurvivingRelationSources(tx, sources);
 
     return { deleted, done: false };
   };

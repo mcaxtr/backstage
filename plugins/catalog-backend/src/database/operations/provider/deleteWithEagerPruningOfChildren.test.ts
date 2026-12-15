@@ -56,10 +56,11 @@ describe.each(databases.eachSupportedId())(
       ...relations: { from: string; to: string }[]
     ) {
       for (const rel of relations) {
+        const [source] = await knex<DbRefreshStateRow>('refresh_state')
+          .where('entity_ref', rel.from)
+          .select('entity_id');
         await knex<DbRelationsRow>('relations').insert({
-          originating_entity_id: await knex<DbRefreshStateRow>('refresh_state')
-            .select('entity_id')
-            .then(rows => rows[0].entity_id), // doesn't matter which one, this is consumed pre-deletion
+          originating_entity_id: source.entity_id,
           source_entity_ref: rel.from,
           target_entity_ref: rel.to,
           type: 'fake',

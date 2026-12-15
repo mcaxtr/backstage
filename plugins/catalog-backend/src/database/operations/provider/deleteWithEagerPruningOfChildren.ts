@@ -17,7 +17,10 @@
 import { Knex } from 'knex';
 import lodash from 'lodash';
 import { DbRefreshStateReferencesRow } from '../../tables';
-import { markForStitching } from '../stitcher/markForStitching';
+import {
+  findEmittedRelationSources,
+  markSurvivingRelationSources,
+} from '../relations/findRelationSources';
 
 /**
  * Given a number of entity refs originally created by a given entity provider
@@ -33,6 +36,12 @@ export async function deleteWithEagerPruningOfChildren(options: {
 }): Promise<number> {
   const { knex, entityRefs, sourceKey } = options;
 
+  if (!knex.isTransaction) {
+    return knex.transaction(tx =>
+      deleteWithEagerPruningOfChildren({ ...options, knex: tx }),
+    );
+  }
+
   // Split up the operation by (large) chunks, so that we do not hit database
   // limits for the number of permitted bindings on a precompiled statement
   let removedCount = 0;
@@ -46,16 +55,7 @@ export async function deleteWithEagerPruningOfChildren(options: {
 
     // Chunk again - these can be many more than the outer chunk size
     for (const refsToDelete of lodash.chunk(orphanEntityRefs, 1000)) {
-      await markEntitiesAffectedByDeletionForStitching({
-        knex: options.knex,
-        entityRefs: refsToDelete,
-      });
-      await knex
-        .delete()
-        .from('refresh_state')
-        .whereIn('entity_ref', refsToDelete);
-      // Leave pending stitches intact. The stitcher safely settles missing
-      // entities, while a concurrent reintroduction may still need this work.
+      await deleteEntities(knex, refsToDelete);
     }
 
     // Delete the references that originate only from this entity provider. Note
@@ -226,30 +226,29 @@ async function findDescendantsThatWouldHaveBeenOrphanedByDeletion(options: {
   return { orphanEntityRefs: orphans };
 }
 
-async function markEntitiesAffectedByDeletionForStitching(options: {
-  knex: Knex | Knex.Transaction;
-  entityRefs: string[];
-}) {
-  const { knex, entityRefs } = options;
+async function deleteEntities(
+  knex: Knex | Knex.Transaction,
+  entityRefs: string[],
+) {
+  // A processor updates its refresh_state row before writing relations.
+  // Wait for in-flight writes and prevent new ones until deletion.
+  const originIds = await knex('refresh_state')
+    .whereIn('entity_ref', entityRefs)
+    .forUpdate()
+    .pluck('entity_id');
+  const emitted = await findEmittedRelationSources(knex, originIds);
+  const incoming = await knex('relations')
+    .whereIn('target_entity_ref', entityRefs)
+    .distinct('source_entity_ref');
 
-  // We want to re-stitch anything that has a relation pointing to the
-  // soon-to-be-deleted entity. In many circumstances we also re-stitch children
-  // in the refresh_state_references graph because their orphan state might
-  // change, but not here - this code by its very definition is meant to not
-  // leave any orphans behind, so we can simplify away that.
-  const affectedIds = await knex
-    .distinct('refresh_state.entity_id AS entity_id')
-    .from('relations')
-    .join(
-      'refresh_state',
-      'relations.source_entity_ref',
-      'refresh_state.entity_ref',
-    )
-    .whereIn('relations.target_entity_ref', entityRefs)
-    .then(rows => rows.map(row => row.entity_id));
-
-  await markForStitching({
+  // Leave pending stitches intact. The deletion trigger also queues each
+  // deleted ref so the stitcher can reconcile it with the current candidate.
+  await knex('refresh_state').whereIn('entity_id', originIds).delete();
+  await markSurvivingRelationSources(
     knex,
-    entityIds: affectedIds,
-  });
+    new Set([
+      ...incoming.map(row => row.source_entity_ref),
+      ...emitted.map(row => row.sourceRef),
+    ]),
+  );
 }

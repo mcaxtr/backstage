@@ -188,12 +188,12 @@ The diagram shows how the stitcher reads from several sources:
 
 - The processed entity, as returned from the processing step
 - The errors, if any, that were emitted by the processing step
-- All relations that were emitted by the processing step, as well as any
-  relations emitted by _other_ entity processing steps that happen to point at
-  the current entity
+- All relations that have the current entity as their source
 
-The last part is noteworthy: This is how the stitcher is able to collect all of
-the relation edges, both incoming and outgoing, no matter who produced them.
+A processor can emit a relation between two other entities. For example, a
+processor reading a service map can report that checkout depends on payments.
+If the catalog deletes the service map, the stitcher removes that dependency
+from checkout unless another entity still reports it.
 
 :::note[Technical note]
 
